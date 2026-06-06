@@ -1,0 +1,1127 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>알까기</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0d1117;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
+            overflow: hidden;
+        }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+const W = 900, H = 700;
+canvas.width = W; canvas.height = H;
+
+function resize() {
+    const s = Math.min((innerWidth - 10) / W, (innerHeight - 10) / H);
+    canvas.style.width = W*s+'px'; canvas.style.height = H*s+'px';
+}
+resize(); window.addEventListener('resize', resize);
+
+// ── 상수 ─────────────────────────────────────────────────────────────────
+const STATE = { MENU:0, PLAYING:1, GAMEOVER:2, DIFFSELECT:3 };
+const MODE  = { PVE:0, PVP:1 };
+
+// AI 난이도별 파라미터
+const DIFF_DEFS = {
+    EASY:   { label:'쉬움',   sub:'조준이 엉성하고 아이템도 잘 안 씀',
+              angleErr:0.50, powMin:0.40, powMax:0.85, useItem:0.35, smartTarget:false, knockout:false, smartItem:false, color:'#27ae60', hcol:'#2ecc71' },
+    NORMAL: { label:'보통',   sub:'가장자리 구슬을 노리는 균형형',
+              angleErr:0.12, powMin:0.70, powMax:1.00, useItem:0.80, smartTarget:true,  knockout:false, smartItem:false, color:'#e67e22', hcol:'#f39c12' },
+    HARD:   { label:'어려움', sub:'거리에 맞춰 파워를 조절하는 정밀형',
+              angleErr:0.025,powMin:0.92, powMax:1.00, useItem:1.00, smartTarget:true,  knockout:true,  smartItem:true,  adaptivePower:true, color:'#c0392b', hcol:'#e74c3c' },
+};
+// AI가 선호하는 아이템 우선순위(클수록 우선)
+const AI_ITEM_PRIORITY = { FIRE:9, LIGHTNING:8, MERGE:7, AGAIN:7, GHOST:6, CHAIN:6, MAGNET:6, WIND:6, SWAP:6, STEAL:6, EXPLODE:5, ICE:5, MINE:5, REVIVE:5, ROULETTE:4, MIRROR:4, BIG:4, SHIELD:4, SPIRAL:3, BOUNCE:2, SPLIT:2 };
+
+const BOARD      = { x:160, y:80, w:580, h:580 }; // 30×30 (cs=20px)
+const MR         = 7;
+const FRIC       = 0.975;
+const MAX_PW     = 22;
+const AI_MS      = 950;
+const N_COLS     = 6;     // 진영당 가로 줄 수
+const N_ROWS     = 9;     // 진영당 세로 줄 수
+const N_MARBLES  = N_COLS * N_ROWS; // 진영당 구슬 수 = 54
+
+// 아이템 정의
+const ITEM_DEFS = {
+    FIRE:      { emoji:'🔥', name:'화염구', desc:'파워 ×3.2 초고속 발사',     color:'#e74c3c', bg:'rgba(100,15,5,0.88)',   instant:false },
+    ICE:       { emoji:'❄️', name:'냉동',   desc:'상대 구슬에 고마찰 부여',   color:'#74b9ff', bg:'rgba(8,45,110,0.88)',   instant:true  },
+    EXPLODE:   { emoji:'💥', name:'폭발',   desc:'충돌 시 주변 폭발',         color:'#f1c40f', bg:'rgba(100,65,0,0.88)',  instant:false },
+    BIG:       { emoji:'🪨', name:'거대화', desc:'구슬 크기 2.5배',           color:'#a29bfe', bg:'rgba(50,8,90,0.88)',   instant:false },
+    BOUNCE:    { emoji:'🌀', name:'반사',   desc:'벽에서 튕겨 나옴',          color:'#00b894', bg:'rgba(0,70,50,0.88)',   instant:false },
+    LIGHTNING: { emoji:'⚡', name:'번개',   desc:'관통: 상대를 뚫고 지남',    color:'#f9ca24', bg:'rgba(90,65,0,0.88)',   instant:false },
+    MAGNET:    { emoji:'🧲', name:'자석',   desc:'상대를 가장자리로 당김',    color:'#fd79a8', bg:'rgba(90,0,45,0.88)',   instant:true  },
+    SPLIT:     { emoji:'✂️', name:'분열',   desc:'첫 충돌 시 3갈래로 분열',  color:'#55efc4', bg:'rgba(0,80,55,0.88)',   instant:false },
+    SHIELD:    { emoji:'🛡️', name:'방패',   desc:'아군 구슬 하나 무적화',     color:'#fdcb6e', bg:'rgba(85,55,0,0.88)',   instant:true  },
+    SPIRAL:    { emoji:'🌪️', name:'나선',   desc:'구슬이 곡선 궤적으로 날아감', color:'#a29bfe', bg:'rgba(40,0,100,0.88)', instant:false },
+    MERGE:     { emoji:'🌟', name:'합체',   desc:'아군 구슬 전부를 하나로 합침', color:'#f9ca24', bg:'rgba(90,60,0,0.92)',  instant:true  },
+    CHAIN:     { emoji:'☄️', name:'연쇄반응', desc:'닿을 때마다 작은 폭발 연쇄', color:'#ff7675', bg:'rgba(100,30,15,0.9)', instant:false },
+    MINE:      { emoji:'💣', name:'지뢰',   desc:'내 진영 앞 지뢰 설치, 적이 밟으면 폭발', color:'#636e72', bg:'rgba(25,25,30,0.9)', instant:true  },
+    WIND:      { emoji:'🌬️', name:'돌풍',   desc:'끝에 몰린 상대를 뒤로 밀어냄', color:'#81ecec', bg:'rgba(0,60,60,0.9)',  instant:true  },
+    AGAIN:     { emoji:'⏱️', name:'한 번 더', desc:'이번 턴에 한 번 더 발사',   color:'#ffeaa7', bg:'rgba(90,75,0,0.9)',   instant:true  },
+    GHOST:     { emoji:'👻', name:'유령',   desc:'아군은 통과, 적만 친다',    color:'#dfe6e9', bg:'rgba(55,65,75,0.9)',  instant:false },
+    SWAP:      { emoji:'🔄', name:'위치교환', desc:'내 구슬과 적 구슬 위치 맞바꿈', color:'#00cec9', bg:'rgba(0,60,60,0.9)',   instant:true  },
+    REVIVE:    { emoji:'💖', name:'부활',   desc:'아군 구슬 하나를 진영에 되살림', color:'#fd79a8', bg:'rgba(90,0,45,0.9)',  instant:true  },
+    MIRROR:    { emoji:'🪞', name:'거울',   desc:'다음 상대 공격을 반사',     color:'#a29bfe', bg:'rgba(40,30,90,0.9)',  instant:true  },
+    STEAL:     { emoji:'🦝', name:'강탈',   desc:'상대 아이템 하나를 훔침',   color:'#e17055', bg:'rgba(80,30,10,0.9)',  instant:true  },
+    ROULETTE:  { emoji:'🎰', name:'룰렛',   desc:'무작위 능력이 랜덤 발동',   color:'#fdcb6e', bg:'rgba(85,55,0,0.9)',   instant:true  },
+};
+const ITEM_POOL   = Object.keys(ITEM_DEFS);
+const ITEM_CHANCE = 0.80;
+const MAX_ITEMS   = 3;
+
+// ── 게임 상태 ────────────────────────────────────────────────────────────
+let gameState    = STATE.MENU;
+let gameMode     = MODE.PVP;
+let aiDiff       = 'NORMAL';
+let turn         = 0;
+let marbles      = [];
+let selected     = null;
+let dragAnchor   = null;
+let mouse        = { x:0, y:0 };
+let moving       = false;
+let aiPending    = false;
+let winner       = -1;
+let playerItems  = [[], []];
+let equippedItem = null;
+let explosions   = [];
+let newItemFlash = [0, 0];
+let mines        = [];     // {x,y,owner,armed}
+let extraTurn    = false;  // ⏱️한 번 더 사용 시 턴 유지
+let mirror       = [false, false]; // 🪞거울: 다음 상대 공격 반사
+
+// ── Marble 클래스 ────────────────────────────────────────────────────────
+class Marble {
+    constructor(x, y, player) {
+        this.x=x; this.y=y; this.vx=0; this.vy=0;
+        this.player=player; this.alive=true; this.r=MR;
+        this.onFire=false; this.willExplode=false; this.hasExploded=false;
+        this.big=false; this.bouncy=false; this.iceDebuff=0;
+        this.piercing=false; this.willSplit=false; this.hasSplit=false;
+        this.shielded=false; this.spiral=0; this.isClone=false;
+        this.isMerged=false; this.mergedCount=0;
+        this.chain=false; this.chainCD=0;
+        this.ghost=false;
+    }
+
+    update() {
+        if (!this.alive) return;
+        this.x += this.vx; this.y += this.vy;
+        let fric = this.iceDebuff > 0 ? FRIC * 0.86 : FRIC;
+        if (this.isMerged) fric = 1 - (1 - fric) * 2.0;  // 합체 구슬: 무거워서 마찰 2배, 빨리 멈춤
+        this.vx *= fric; this.vy *= fric;
+        if (Math.abs(this.vx) < 0.05) this.vx = 0;
+        if (Math.abs(this.vy) < 0.05) this.vy = 0;
+        if (this.iceDebuff > 0) this.iceDebuff--;
+        if (this.chainCD > 0) this.chainCD--;
+
+        // 반사 / 방패: 벽 튕기기
+        if (this.bouncy || this.shielded) {
+            if (this.x - this.r < BOARD.x   && this.vx < 0) { this.x = BOARD.x + this.r;            this.vx *= -0.88; }
+            if (this.x + this.r > BOARD.x+BOARD.w && this.vx > 0) { this.x = BOARD.x+BOARD.w-this.r; this.vx *= -0.88; }
+            if (this.y - this.r < BOARD.y   && this.vy < 0) { this.y = BOARD.y + this.r;            this.vy *= -0.88; }
+            if (this.y + this.r > BOARD.y+BOARD.h && this.vy > 0) { this.y = BOARD.y+BOARD.h-this.r; this.vy *= -0.88; }
+        }
+
+        // 나선: 매 프레임 방향 회전
+        if (this.spiral !== 0 && this.speed > 0.1) {
+            const spd=this.speed, ang=Math.atan2(this.vy,this.vx)+this.spiral;
+            this.vx=Math.cos(ang)*spd; this.vy=Math.sin(ang)*spd;
+        }
+
+        // 정지 시 이펙트 해제
+        if (this.speed < 0.08) {
+            if (this.big)    { this.r = MR; this.big = false; }
+            if (this.bouncy || this.shielded) {
+                // 판 안으로 위치 보정 (방패는 무적 유지, 반사만 해제)
+                this.x = Math.max(BOARD.x+this.r, Math.min(BOARD.x+BOARD.w-this.r, this.x));
+                this.y = Math.max(BOARD.y+this.r, Math.min(BOARD.y+BOARD.h-this.r, this.y));
+                this.bouncy=false;   // 방패는 nextTurn에서 다음 자기 턴에 해제
+            }
+            if (this.spiral !== 0)   this.spiral=0;
+            if (this.piercing)       this.piercing=false;
+            if (this.chain)          this.chain=false;
+            if (this.ghost)          this.ghost=false;
+            if (this.isClone)        this.alive=false;  // 분열 클론은 멈추면 즉시 사라짐
+        }
+    }
+
+    get speed() { return Math.hypot(this.vx, this.vy); }
+
+    outOfBounds() {
+        if (this.bouncy || this.shielded) return false;
+        // 중심이 반지름만큼 가장자리를 넘으면(몸 전체가 밖으로) 사망 — 합체/일반 동일
+        const pad = this.r;
+        return this.x < BOARD.x-pad || this.x > BOARD.x+BOARD.w+pad ||
+               this.y < BOARD.y-pad || this.y > BOARD.y+BOARD.h+pad;
+    }
+
+    draw() {
+        if (!this.alive) return;
+        const C = [
+            { inner:'#ff8a80', mid:'#e74c3c', outer:'#c0392b' },
+            { inner:'#82c8ff', mid:'#3498db', outer:'#2475b0' }
+        ][this.player];
+
+        // 아이템 이펙트 글로우
+        if (this.ghost) {
+            const t=Date.now()/90;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+5+Math.sin(t)*1.5, 0, Math.PI*2);
+            ctx.fillStyle=`rgba(255,255,255,${0.22+0.12*Math.sin(t)})`; ctx.fill();
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+2, 0, Math.PI*2);
+            ctx.strokeStyle='rgba(223,230,233,0.6)'; ctx.lineWidth=1.5; ctx.setLineDash([3,3]); ctx.stroke(); ctx.setLineDash([]);
+        }
+        if (this.chain) {
+            const t=Date.now()/50;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+6+Math.sin(t)*2, 0, Math.PI*2);
+            ctx.fillStyle=`rgba(255,90,60,${0.4+0.2*Math.sin(t)})`; ctx.fill();
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+3, 0, Math.PI*2);
+            ctx.strokeStyle=`rgba(255,160,80,${0.7+0.3*Math.sin(t*1.3)})`; ctx.lineWidth=2; ctx.stroke();
+        }
+        if (this.onFire) {
+            const t = Date.now()/70;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+7+Math.sin(t)*2, 0, Math.PI*2);
+            ctx.fillStyle = `rgba(255,100,0,${0.38+0.18*Math.sin(t)})`; ctx.fill();
+        }
+        if (this.willExplode && !this.hasExploded) {
+            const t = Date.now()/55;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+5+Math.sin(t)*2, 0, Math.PI*2);
+            ctx.strokeStyle = `rgba(255,220,0,${0.75+0.25*Math.sin(t)})`; ctx.lineWidth=2.5; ctx.stroke();
+        }
+        if (this.bouncy) {
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+4, 0, Math.PI*2);
+            ctx.strokeStyle='rgba(0,184,148,0.55)'; ctx.lineWidth=2; ctx.stroke();
+        }
+        if (this.piercing) {
+            const t=Date.now()/40;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+6+Math.sin(t)*2, 0, Math.PI*2);
+            ctx.strokeStyle=`rgba(249,202,36,${0.7+0.3*Math.sin(t)})`; ctx.lineWidth=2.5; ctx.stroke();
+        }
+        if (this.shielded) {
+            const t=Date.now()/60;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+7, 0, Math.PI*2);
+            ctx.strokeStyle=`rgba(253,203,110,${0.55+0.35*Math.sin(t)})`; ctx.lineWidth=3; ctx.stroke();
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+10, 0, Math.PI*2);
+            ctx.strokeStyle=`rgba(253,203,110,${0.2+0.1*Math.sin(t)})`; ctx.lineWidth=4; ctx.stroke();
+        }
+        if (this.willSplit && !this.hasSplit) {
+            const t=Date.now()/45;
+            for (let d=0;d<3;d++) {
+                const a=d*Math.PI*2/3+t;
+                ctx.beginPath(); ctx.arc(this.x+Math.cos(a)*(this.r+6), this.y+Math.sin(a)*(this.r+6), 3, 0, Math.PI*2);
+                ctx.fillStyle='rgba(85,239,196,0.85)'; ctx.fill();
+            }
+        }
+        if (this.spiral !== 0) {
+            const t=Date.now()/50;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+5+Math.sin(t)*1.5, 0, Math.PI*2);
+            ctx.strokeStyle=`rgba(162,155,254,${0.5+0.25*Math.sin(t)})`; ctx.lineWidth=2; ctx.stroke();
+        }
+
+        // 그림자
+        ctx.beginPath(); ctx.arc(this.x+2, this.y+4, this.r*0.85, 0, Math.PI*2);
+        ctx.fillStyle='rgba(0,0,0,0.25)'; ctx.fill();
+
+        // 본체
+        const inner = this.isMerged ? '#fff9c4' : this.iceDebuff>0 ? '#b2d8ff' : C.inner;
+        const mid   = this.isMerged ? '#f9ca24' : this.iceDebuff>0 ? '#5ab4ff' : C.mid;
+        const outer = this.isMerged ? '#e17055' : this.iceDebuff>0 ? '#0057b8' : C.outer;
+        const g = ctx.createRadialGradient(
+            this.x-this.r*0.35, this.y-this.r*0.38, this.r*0.05,
+            this.x+this.r*0.1,  this.y+this.r*0.12, this.r);
+        g.addColorStop(0, inner); g.addColorStop(0.45, mid); g.addColorStop(1, outer);
+        ctx.beginPath(); ctx.arc(this.x, this.y, this.r, 0, Math.PI*2);
+        ctx.fillStyle=g; ctx.fill();
+
+        // 광택
+        ctx.beginPath(); ctx.arc(this.x-this.r*0.28, this.y-this.r*0.32, this.r*0.27, 0, Math.PI*2);
+        ctx.fillStyle='rgba(255,255,255,0.44)'; ctx.fill();
+
+        // 합체 구슬 궤도 이펙트
+        if (this.isMerged) {
+            const t=Date.now()/110, pulse=Math.sin(t);
+            // 황금 외곽 광채
+            const glow=ctx.createRadialGradient(this.x,this.y,this.r*0.8, this.x,this.y,this.r+18+pulse*5);
+            glow.addColorStop(0,`rgba(255,215,0,${0.35+0.1*pulse})`);
+            glow.addColorStop(1,'rgba(0,0,0,0)');
+            ctx.beginPath(); ctx.arc(this.x,this.y,this.r+18+pulse*5,0,Math.PI*2);
+            ctx.fillStyle=glow; ctx.fill();
+            // 합쳐진 구슬 수만큼 궤도 파티클
+            const ORBIT_COLORS=['#e74c3c','#3498db','#f39c12','#2ecc71','#9b59b6','#fd79a8','#00b894','#f1c40f','#a29bfe','#ff7675'];
+            const n=Math.max(3, this.mergedCount);
+            for (let i=0;i<n;i++) {
+                const a=t*1.5+i*(Math.PI*2/n);
+                ctx.beginPath(); ctx.arc(this.x+Math.cos(a)*(this.r+10), this.y+Math.sin(a)*(this.r+10), 3.5, 0, Math.PI*2);
+                ctx.fillStyle=ORBIT_COLORS[i%10]; ctx.fill();
+            }
+            // 내부 무늬 — 회전하는 빛줄기
+            ctx.save(); ctx.globalAlpha=0.18;
+            ctx.translate(this.x,this.y); ctx.rotate(t*0.6);
+            for (let i=0;i<6;i++) {
+                ctx.beginPath(); ctx.moveTo(0,0);
+                ctx.arc(0,0,this.r,i*Math.PI/3,(i+0.5)*Math.PI/3);
+                ctx.fillStyle='#fff'; ctx.fill();
+            }
+            ctx.restore();
+        }
+
+        // 선택 링
+        if (this === selected) {
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.r+6, 0, Math.PI*2);
+            ctx.strokeStyle='#f1c40f'; ctx.lineWidth=2.5;
+            ctx.setLineDash([6,4]); ctx.stroke(); ctx.setLineDash([]);
+        }
+    }
+}
+
+// ── 초기화 ───────────────────────────────────────────────────────────────
+function initGame() {
+    marbles=[]; turn=0; selected=null; dragAnchor=null;
+    moving=false; aiPending=false; winner=-1;
+    playerItems=[[], []]; equippedItem=null; explosions=[]; newItemFlash=[0,0];
+    mines=[]; extraTurn=false; mirror=[false,false];
+
+    // 각 진영 영역 안에 완전히 무작위로 흩뿌림
+    const pad   = 16;                            // 벽에서 띄울 여백
+    const zoneW = BOARD.w * 0.42;                // 진영 가로 폭(중앙은 비움)
+    const placeRandom = (player, xMin) => {
+        let tries = 0;
+        for (let i = 0; i < N_MARBLES;) {
+            const x = xMin + Math.random() * zoneW;
+            const y = BOARD.y + pad + Math.random() * (BOARD.h - 2 * pad);
+            // 너무 겹치지 않게 최소 간격 확보 (실패 누적 시 기준 완화)
+            const minGap = MR * 2 + Math.max(0, 4 - tries / 200);
+            const ok = !marbles.some(m =>
+                m.player === player && Math.hypot(m.x - x, m.y - y) < minGap);
+            if (ok || tries > 1500) {
+                marbles.push(new Marble(x, y, player));
+                i++; tries = 0;
+            } else tries++;
+        }
+    };
+    placeRandom(0, BOARD.x + pad);                       // 좌측 진영
+    placeRandom(1, BOARD.x + BOARD.w - pad - zoneW);     // 우측 진영
+    // 혹시 남은 겹침을 부드럽게 해소
+    for (let pass = 0; pass < 6; pass++) resolveCollisions();
+    marbles.forEach(m => { m.vx = 0; m.vy = 0; });
+}
+
+// ── 물리 ─────────────────────────────────────────────────────────────────
+function resolveCollisions() {
+    const alive = marbles.filter(m => m.alive);
+    for (let i=0; i<alive.length; i++) {
+        for (let j=i+1; j<alive.length; j++) {
+            const a=alive[i], b=alive[j];
+            const dx=b.x-a.x, dy=b.y-a.y, dist=Math.hypot(dx,dy);
+            const minD=a.r+b.r;
+            // 유령: 같은 편 구슬과는 충돌하지 않고 통과
+            if ((a.ghost || b.ghost) && a.player === b.player) continue;
+            if (dist < minD && dist > 0.01) {
+                const nx=dx/dist, ny=dy/dist, ov=(minD-dist)*0.5;
+
+                // 거울: 상대가 내 구슬을 칠 때 공격자를 튕겨냄
+                if (a.player !== b.player) {
+                    const def = mirror[a.player] ? a : (mirror[b.player] ? b : null);
+                    if (def) {
+                        const atk = (def===a) ? b : a;
+                        if (atk.speed > 0.5) {
+                            const ux=(atk.x-def.x)/dist, uy=(atk.y-def.y)/dist, sp=atk.speed;
+                            atk.vx=ux*sp*0.95; atk.vy=uy*sp*0.95;
+                            atk.x=def.x+ux*(minD+1); atk.y=def.y+uy*(minD+1);
+                            mirror[def.player]=false;
+                            continue;   // def는 밀리지 않음
+                        }
+                    }
+                }
+
+                if (a.piercing || b.piercing) {
+                    // 번개: 관통 — 상대에게 운동량 전달, 자신은 속도 유지
+                    const [pc,ot] = a.piercing ? [a,b] : [b,a];
+                    if (pc.speed > 0.5) { ot.vx+=pc.vx*0.65; ot.vy+=pc.vy*0.65; }
+                    ot.x+=nx*ov*2; ot.y+=ny*ov*2; // 상대만 밀어냄
+                } else {
+                    // 질량 ∝ r² 비례 탄성 충돌
+                    const ma=a.r*a.r, mb=b.r*b.r, mt=ma+mb;
+                    a.x-=nx*ov*(mb/mt)*2; a.y-=ny*ov*(mb/mt)*2;
+                    b.x+=nx*ov*(ma/mt)*2; b.y+=ny*ov*(ma/mt)*2;
+                    const dvx=a.vx-b.vx, dvy=a.vy-b.vy, dot=dvx*nx+dvy*ny;
+                    if (dot>0) {
+                        const f=2*dot/mt;
+                        a.vx-=f*mb*nx; a.vy-=f*mb*ny;
+                        b.vx+=f*ma*nx; b.vy+=f*ma*ny;
+                    }
+                }
+
+                // 폭발 체크
+                [a, b].forEach(m => {
+                    if (m.willExplode && !m.hasExploded) {
+                        m.hasExploded=true; m.willExplode=false; triggerExplosion(m.x, m.y);
+                    }
+                });
+                // 분열 체크
+                [a, b].forEach(m => {
+                    if (m.willSplit && !m.hasSplit) {
+                        m.hasSplit=true; m.willSplit=false; triggerSplit(m);
+                    }
+                });
+                // 연쇄반응 — 닿은 구슬에게 전염되어 다음 충돌에서도 폭발이 이어짐
+                if (a.chain || b.chain) {
+                    a.chain = true; b.chain = true;     // 전염
+                    [a, b].forEach(m => {
+                        if (m.chainCD<=0 && m.speed>1.0) {
+                            m.chainCD=7; triggerExplosion(m.x, m.y, 42, 6.5);  // 더 작은 폭발
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+function checkBoundaries() {
+    marbles.forEach(m => { if (m.alive && m.outOfBounds()) m.alive=false; });
+}
+
+function triggerSplit(m) {
+    const spd=m.speed; if (spd < 0.5) return;
+    const angle=Math.atan2(m.vy, m.vx), spread=Math.PI/6;
+    [-spread, spread].forEach(da => {
+        const c=new Marble(m.x, m.y, m.player);
+        c.vx=Math.cos(angle+da)*spd*0.88; c.vy=Math.sin(angle+da)*spd*0.88;
+        c.isClone=true; marbles.push(c);
+    });
+}
+
+function triggerExplosion(ex, ey, R=115, F=22) {
+    explosions.push({ x:ex, y:ey, r:R*0.07, alpha:1.0, max:R });
+    marbles.forEach(m => {
+        if (!m.alive) return;
+        const dx=m.x-ex, dy=m.y-ey, d=Math.hypot(dx,dy);
+        if (d < R && d > 0.01) { m.vx+=(dx/d)*F*(1-d/R); m.vy+=(dy/d)*F*(1-d/R); }
+    });
+}
+
+// ── 아이템 시스템 ─────────────────────────────────────────────────────────
+function applyInstantItem(type, player) {
+    const opp = marbles.filter(m=>m.player!==player&&m.alive&&!m.isClone);
+    const mine = marbles.filter(m=>m.player===player&&m.alive&&!m.isClone);
+    if (type==='ICE') {
+        opp.forEach(m=>{ m.iceDebuff=120; });
+    } else if (type==='MAGNET') {
+        // 상대 전체를 각자 가장 가까운 가장자리로 끌어당김(board-wipe).
+        // 단 예전(force 12)보다 약하게 — 가장자리에 가까운 구슬만 위협적
+        const FORCE=1;
+        opp.forEach(m=>{
+            const toL=m.x-BOARD.x, toR=BOARD.x+BOARD.w-m.x;
+            const toT=m.y-BOARD.y, toB=BOARD.y+BOARD.h-m.y;
+            const minEdge=Math.min(toL,toR,toT,toB);
+            if (minEdge===toL) m.vx-=FORCE;
+            else if (minEdge===toR) m.vx+=FORCE;
+            else if (minEdge===toT) m.vy-=FORCE;
+            else m.vy+=FORCE;
+        });
+    } else if (type==='SHIELD') {
+        if (mine.length>0) {
+            mine[Math.floor(Math.random()*mine.length)].shielded=true;
+        }
+    } else if (type==='MERGE') {
+        const targets=marbles.filter(m=>m.player===player&&m.alive&&!m.isClone);
+        if (targets.length===0) return;
+        // 무게중심
+        const cx=targets.reduce((s,m)=>s+m.x,0)/targets.length;
+        const cy=targets.reduce((s,m)=>s+m.y,0)/targets.length;
+        // 반지름: 면적 보존 × 시각 배율
+        const count=targets.length;
+        const newR=Math.max(MR*2.5, Math.sqrt(count)*MR*1.85);
+        // 기존 구슬 제거
+        targets.forEach(m=>{ m.alive=false; });
+        // 합체 구슬 생성
+        const merged=new Marble(
+            Math.max(BOARD.x+newR, Math.min(BOARD.x+BOARD.w-newR, cx)),
+            Math.max(BOARD.y+newR, Math.min(BOARD.y+BOARD.h-newR, cy)),
+            player
+        );
+        merged.r=newR; merged.isMerged=true; merged.mergedCount=count;
+        marbles.push(merged);
+    } else if (type==='MINE') {
+        // 내 진영 앞쪽(중앙寄り)에 지뢰 설치
+        const mx = BOARD.x + BOARD.w*(player===0 ? 0.40 : 0.60) + (Math.random()-0.5)*80;
+        const my = BOARD.y + BOARD.h*(0.2+Math.random()*0.6);
+        mines.push({ x:mx, y:my, owner:player, armed:true });
+    } else if (type==='WIND') {
+        // 너프: 상대 구슬만, 그들의 뒤쪽 가장자리로. 끝에 가까울수록 강함(끝에 몰린 것만 위협)
+        const dir = player===0 ? 1 : -1;            // 상대의 뒤 가장자리 방향
+        const backX = player===0 ? BOARD.x+BOARD.w : BOARD.x;
+        const REACH = 150, BASE = 1.0, MAXF = 4.0;
+        opp.forEach(m=>{
+            const distBack = Math.abs(backX - m.x);  // 뒤 가장자리까지 거리
+            if (distBack > REACH) return;             // 깊숙한 구슬은 영향 없음
+            const f = BASE + (MAXF-BASE)*(1 - distBack/REACH);
+            m.vx += dir*f;
+        });
+    } else if (type==='AGAIN') {
+        extraTurn = true;   // 이번 발사 후 턴을 넘기지 않음
+    } else if (type==='SWAP') {
+        // 적진 깊숙한 적 구슬을 내 중앙 근처 구슬과 위치 교환 (숨은 적을 끌어냄)
+        if (opp.length && mine.length) {
+            const centerX = BOARD.x + BOARD.w/2;
+            const enemyDir = player===0 ? 1 : -1;
+            let enemy=opp[0], eb=-Infinity;
+            opp.forEach(m=>{ const depth=(m.x-centerX)*enemyDir; if(depth>eb){eb=depth;enemy=m;} });
+            let ally=mine[0], ab=Infinity;
+            mine.forEach(m=>{ const dc=Math.abs(m.x-centerX); if(dc<ab){ab=dc;ally=m;} });
+            const tx=ally.x, ty=ally.y; ally.x=enemy.x; ally.y=enemy.y; enemy.x=tx; enemy.y=ty;
+        }
+    } else if (type==='REVIVE') {
+        // 내 진영 뒤쪽 빈 자리에 아군 구슬 하나 추가
+        const zoneW = BOARD.w*0.42;
+        const xMin = player===0 ? BOARD.x+16 : BOARD.x+BOARD.w-16-zoneW;
+        let placed=false;
+        for (let t=0; t<400 && !placed; t++) {
+            const x=xMin+Math.random()*zoneW, y=BOARD.y+16+Math.random()*(BOARD.h-32);
+            if (!marbles.some(m=>m.alive && Math.hypot(m.x-x,m.y-y)<MR*2+2)) {
+                marbles.push(new Marble(x,y,player)); placed=true;
+            }
+        }
+        if (!placed) marbles.push(new Marble(xMin+zoneW/2, BOARD.y+BOARD.h/2, player));
+    } else if (type==='MIRROR') {
+        mirror[player]=true;
+    } else if (type==='STEAL') {
+        const foe=1-player;
+        if (playerItems[foe].length && playerItems[player].length<MAX_ITEMS) {
+            const i=Math.floor(Math.random()*playerItems[foe].length);
+            const stolen=playerItems[foe].splice(i,1)[0];
+            playerItems[player].push(stolen);
+        }
+    } else if (type==='ROULETTE') {
+        const pool=['ICE','MAGNET','SHIELD','WIND','MINE','AGAIN','SWAP','STEAL','MIRROR'];
+        const rolled=pool[Math.floor(Math.random()*pool.length)];
+        applyInstantItem(rolled, player);   // 한 단계 재귀(룰렛 풀은 전부 즉시형)
+    }
+}
+
+// 지뢰: 움직이는 적 구슬이 밟으면 폭발
+function checkMines() {
+    if (!mines.length) return;
+    mines.forEach(mine=>{
+        if (!mine.armed) return;
+        for (const m of marbles) {
+            if (!m.alive || m.player===mine.owner) continue;
+            if (m.speed>0.6 && Math.hypot(m.x-mine.x, m.y-mine.y) < m.r+14) {
+                mine.armed=false;
+                triggerExplosion(mine.x, mine.y, 130, 24);
+                break;
+            }
+        }
+    });
+    mines = mines.filter(mn=>mn.armed);
+}
+
+function applyItemToMarble(marble, type) {
+    switch(type) {
+        case 'FIRE':      marble.onFire=true;                               return 3.2;
+        case 'EXPLODE':   marble.willExplode=true; marble.hasExploded=false; return 1.3;
+        case 'BIG':       marble.r=MR*2.5; marble.big=true;                return 1.0;
+        case 'BOUNCE':    marble.bouncy=true;                               return 1.2;
+        case 'LIGHTNING': marble.piercing=true;                             return 1.9;
+        case 'SPLIT':     marble.willSplit=true; marble.hasSplit=false;     return 1.1;
+        case 'SPIRAL':    marble.spiral=0.055;                              return 1.15;
+        case 'CHAIN':     marble.chain=true; marble.chainCD=0;              return 1.4;
+        case 'GHOST':     marble.ghost=true;                                return 1.0;
+        default:          return 1.0;
+    }
+}
+
+// ── 턴 관리 ──────────────────────────────────────────────────────────────
+function checkWin() {
+    const c1=marbles.filter(m=>m.player===0&&m.alive&&!m.isClone).length;
+    const c2=marbles.filter(m=>m.player===1&&m.alive&&!m.isClone).length;
+    if (c1===0&&c2===0) { winner=2; gameState=STATE.GAMEOVER; return true; }
+    if (c1===0)         { winner=1; gameState=STATE.GAMEOVER; return true; }
+    if (c2===0)         { winner=0; gameState=STATE.GAMEOVER; return true; }
+    return false;
+}
+
+function nextTurn() {
+    selected=null; dragAnchor=null; moving=false; equippedItem=null;
+
+    if (checkWin()) return;
+
+    // ⏱️한 번 더: 턴을 넘기지 않고 같은 플레이어가 다시 (추가 아이템 드롭 없음)
+    if (extraTurn) {
+        extraTurn=false;
+        if (gameMode===MODE.PVE && turn===1) {
+            aiPending=true;
+            setTimeout(()=>{ doAI(); aiPending=false; moving=true; }, AI_MS);
+        }
+        return;
+    }
+
+    turn=1-turn;
+
+    // 방패/거울 만료: 자기 턴이 다시 돌아오면 해제 (상대 턴 동안 유지됨)
+    marbles.forEach(m=>{ if (m.player===turn && m.shielded) m.shielded=false; });
+    if (mirror[turn]) mirror[turn]=false;
+
+    // 아이템 드롭 (합체 구슬 보유 시 일부 아이템 제외)
+    if (Math.random() < ITEM_CHANCE && playerItems[turn].length < MAX_ITEMS) {
+        const hasMerged = marbles.some(m=>m.player===turn && m.alive && m.isMerged);
+        let pool = ITEM_POOL;
+        if (hasMerged) pool = pool.filter(t=>!['BIG','MERGE','FIRE','LIGHTNING'].includes(t));
+        const type = pool[Math.floor(Math.random()*pool.length)];
+        playerItems[turn].push(type);
+        newItemFlash[turn] = 90;
+    }
+
+    if (gameMode===MODE.PVE && turn===1) {
+        aiPending=true;
+        setTimeout(()=>{ doAI(); aiPending=false; moving=true; }, AI_MS);
+    }
+}
+
+// ── AI ───────────────────────────────────────────────────────────────────
+// 점 (x,y)에서 방향(dx,dy)으로 갈 때 판을 벗어나기까지의 거리
+function edgeDistAlong(x, y, dx, dy) {
+    let t = Infinity;
+    if (dx > 0.001)  t = Math.min(t, (BOARD.x+BOARD.w - x)/dx);
+    if (dx < -0.001) t = Math.min(t, (BOARD.x - x)/dx);
+    if (dy > 0.001)  t = Math.min(t, (BOARD.y+BOARD.h - y)/dy);
+    if (dy < -0.001) t = Math.min(t, (BOARD.y - y)/dy);
+    return t === Infinity ? 9999 : t;
+}
+
+function doAI() {
+    const diff = DIFF_DEFS[aiDiff];
+
+    // 1) 아이템 사용 결정 (있고 확률 통과 시)
+    let heldItem = null;
+    if (playerItems[1].length > 0 && Math.random() < diff.useItem) {
+        let idx = 0;
+        if (diff.smartItem) { // 우선순위 가장 높은 아이템 선택
+            idx = playerItems[1].reduce((bi, t, i, arr) =>
+                (AI_ITEM_PRIORITY[t]||0) > (AI_ITEM_PRIORITY[arr[bi]]||0) ? i : bi, 0);
+        }
+        heldItem = playerItems[1][idx];
+        playerItems[1].splice(idx, 1);
+        // 즉시형은 지금 발동 (보드 상태가 바뀌므로 타겟 선정 전에)
+        if (ITEM_DEFS[heldItem].instant) { applyInstantItem(heldItem, 1); heldItem = null; }
+    }
+
+    // 2) 즉시형 발동 후 현재 보드 기준으로 발사할 구슬·타겟 선정
+    const mine   = marbles.filter(m=>m.player===1 && m.alive && !m.isClone);
+    const theirs = marbles.filter(m=>m.player===0 && m.alive && !m.isClone);
+    if (!mine.length || !theirs.length) return;
+
+    let best=null, bestScore=-Infinity;
+    for (const am of mine) for (const tm of theirs) {
+        const d = Math.hypot(tm.x-am.x, tm.y-am.y);
+        let s = 250/(d+10);
+        if (diff.smartTarget) {
+            const edge = Math.min(tm.x-BOARD.x, BOARD.x+BOARD.w-tm.x, tm.y-BOARD.y, BOARD.y+BOARD.h-tm.y);
+            s += 250/(edge+10);
+        }
+        if (diff.knockout && d > 0.01) {
+            // 이 구슬로 타겟을 밀면 얼마 만에 판 밖으로 나가는지 — 가까울수록 가점
+            const exit = edgeDistAlong(tm.x, tm.y, (tm.x-am.x)/d, (tm.y-am.y)/d);
+            s += 500/(exit+30);
+        }
+        if (s > bestScore) { bestScore=s; best={am, tx:tm.x, ty:tm.y}; }
+    }
+    if (!best) return;
+
+    // 3) 비(非)즉시형 아이템을 발사 구슬에 적용
+    let powerMult = 1.0;
+    if (heldItem) powerMult = applyItemToMarble(best.am, heldItem);
+
+    // 4) 파워 결정
+    let power;
+    if (diff.adaptivePower) {
+        // 상황 적응형: (타겟까지 거리 + 판 밖으로 밀어낼 거리)를 마찰 고려해 역산
+        const d = Math.max(1, Math.hypot(best.tx-best.am.x, best.ty-best.am.y));
+        const exit = edgeDistAlong(best.tx, best.ty, (best.tx-best.am.x)/d, (best.ty-best.am.y)/d);
+        // 총 이동거리 ≈ v0 / (1-마찰).  합체 구슬은 마찰 2배라 더 빨리 멈춤
+        const stopFactor = best.am.isMerged ? 1/((1-FRIC)*2) : 1/(1-FRIC);
+        const needed = (d + exit) * 1.5 / stopFactor;   // 1.5 = 확실히 밀어내기 위한 여유
+        power = Math.min(MAX_PW, Math.max(MAX_PW*0.45, needed/powerMult));
+        power *= 0.97 + Math.random()*0.06;             // 미세한 자연 오차
+    } else {
+        power = MAX_PW * (diff.powMin + Math.random()*(diff.powMax-diff.powMin));
+    }
+
+    // 5) 조준 오차로 발사
+    const angle = Math.atan2(best.ty-best.am.y, best.tx-best.am.x) + (Math.random()-0.5)*diff.angleErr;
+    best.am.vx = Math.cos(angle)*power*powerMult;
+    best.am.vy = Math.sin(angle)*power*powerMult;
+}
+
+// ── 그리기 헬퍼 ──────────────────────────────────────────────────────────
+function rrect(x,y,w,h,r) {
+    ctx.beginPath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+    ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+    ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+    ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+    ctx.closePath();
+}
+
+function drawButton(x,y,w,h,text,col,hCol) {
+    const hov=mouse.x>x&&mouse.x<x+w&&mouse.y>y&&mouse.y<y+h;
+    ctx.fillStyle=hov?hCol:col; rrect(x,y,w,h,12); ctx.fill();
+    ctx.fillStyle='#fff'; ctx.font='bold 20px Malgun Gothic'; ctx.textAlign='center';
+    ctx.fillText(text, x+w/2, y+h/2+7);
+}
+
+function drawBoard() {
+    const LINES=30, cs=BOARD.w/(LINES-1); // cs=20px
+    const bg=ctx.createLinearGradient(BOARD.x,BOARD.y,BOARD.x+BOARD.w,BOARD.y+BOARD.h);
+    bg.addColorStop(0,'#c49033'); bg.addColorStop(0.35,'#e0aa4c');
+    bg.addColorStop(0.65,'#e0aa4c'); bg.addColorStop(1,'#c49033');
+    ctx.fillStyle=bg; ctx.fillRect(BOARD.x,BOARD.y,BOARD.w,BOARD.h);
+
+    ctx.strokeStyle='rgba(55,28,6,0.55)'; ctx.lineWidth=0.8;
+    for (let i=0;i<LINES;i++) {
+        const x=BOARD.x+i*cs, y2=BOARD.y+i*cs;
+        ctx.beginPath(); ctx.moveTo(x,BOARD.y+1); ctx.lineTo(x,BOARD.y+BOARD.h-1); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(BOARD.x+1,y2); ctx.lineTo(BOARD.x+BOARD.w-1,y2); ctx.stroke();
+    }
+
+    ctx.fillStyle='rgba(55,28,6,0.82)';
+    [[3,3],[14,3],[26,3],[3,14],[14,14],[26,14],[3,26],[14,26],[26,26]].forEach(([c,r])=>{
+        ctx.beginPath(); ctx.arc(BOARD.x+c*cs, BOARD.y+r*cs, 4, 0, Math.PI*2); ctx.fill();
+    });
+
+    ctx.strokeStyle='#7d4e24'; ctx.lineWidth=12; ctx.strokeRect(BOARD.x,BOARD.y,BOARD.w,BOARD.h);
+    ctx.strokeStyle='#a87340'; ctx.lineWidth=4;  ctx.strokeRect(BOARD.x+6,BOARD.y+6,BOARD.w-12,BOARD.h-12);
+}
+
+function drawHeader() {
+    const c1=marbles.filter(m=>m.player===0&&m.alive&&!m.isClone).length;
+    const c2=marbles.filter(m=>m.player===1&&m.alive&&!m.isClone).length;
+    const p1act=turn===0&&!moving&&!aiPending&&gameState===STATE.PLAYING;
+    const p2act=turn===1&&!moving&&gameState===STATE.PLAYING;
+
+    ctx.fillStyle=p1act?'#c0392b':'rgba(192,57,43,0.45)';
+    rrect(50,8,105,58,10); ctx.fill();
+    if (p1act){ctx.strokeStyle='#f1c40f';ctx.lineWidth=2;rrect(50,8,105,58,10);ctx.stroke();}
+    ctx.fillStyle='#fff';ctx.font='bold 13px Malgun Gothic';ctx.textAlign='left';
+    ctx.fillText(gameMode===MODE.PVE?'내 구슬':'P1',68,30);
+    if (p1act){ctx.fillStyle='#f1c40f';ctx.font='bold 11px Malgun Gothic';ctx.fillText('▶ 내 차례',68,44);}
+    drawPips(c1,68,54,'#e74c3c',false);
+
+    ctx.fillStyle='#f0e6d3';ctx.font='bold 28px Malgun Gothic';ctx.textAlign='center';
+    ctx.fillText('알까기',W/2,46);
+
+    ctx.fillStyle=p2act?'#2475b0':'rgba(36,117,176,0.45)';
+    rrect(W-155,8,105,58,10); ctx.fill();
+    if (p2act){ctx.strokeStyle='#f1c40f';ctx.lineWidth=2;rrect(W-155,8,105,58,10);ctx.stroke();}
+    ctx.fillStyle='#fff';ctx.font='bold 13px Malgun Gothic';ctx.textAlign='right';
+    ctx.fillText(gameMode===MODE.PVE?`AI·${DIFF_DEFS[aiDiff].label}`:'P2',W-68,30);
+    if (aiPending){ctx.fillStyle='#f1c40f';ctx.font='bold 11px Malgun Gothic';ctx.textAlign='right';ctx.fillText('생각 중...',W-68,44);}
+    else if (p2act){ctx.fillStyle='#f1c40f';ctx.font='bold 11px Malgun Gothic';ctx.textAlign='right';ctx.fillText('내 차례 ◀',W-68,44);}
+    drawPips(c2,W-68,54,'#3498db',true);
+
+    // 🪞 거울 활성 표시
+    ctx.font='15px serif';
+    if (mirror[0]){ ctx.textAlign='left';  ctx.fillText('🪞', 134, 22); }
+    if (mirror[1]){ ctx.textAlign='right'; ctx.fillText('🪞', W-134, 22); }
+}
+
+function drawPips(count,ax,ay,col,right) {
+    // 구슬이 많으므로 "남은수 / 전체" 숫자 + 미니 게이지로 표시
+    ctx.textAlign = right ? 'right' : 'left';
+    ctx.font='bold 17px Malgun Gothic';
+    ctx.fillStyle=col;
+    ctx.fillText(`${count}`, ax, ay+2);
+    const numW = ctx.measureText(`${count}`).width;
+    ctx.fillStyle='rgba(255,255,255,0.45)';
+    ctx.font='11px Malgun Gothic';
+    ctx.fillText(`/ ${N_MARBLES}`, right ? ax-numW-4 : ax+numW+4, ay+2);
+}
+
+// ── 아이템 UI ────────────────────────────────────────────────────────────
+const SLOT_W=46, SLOT_H=46, SLOT_GAP=10;
+
+function slotX(p) { return p===0 ? 52 : W-52-SLOT_W; }
+function slotY(i) { return 175 + i*(SLOT_H+SLOT_GAP); }
+
+function drawItems() {
+    if (gameState!==STATE.PLAYING) return;
+
+    [0,1].forEach(p => {
+        const items=playerItems[p];
+        const sx=slotX(p);
+        const canUse=!moving&&!aiPending&&turn===p&&!(gameMode===MODE.PVE&&p===1);
+
+        // "아이템" 라벨
+        ctx.fillStyle='rgba(255,255,255,0.4)';ctx.font='10px Malgun Gothic';
+        ctx.textAlign=p===0?'left':'right';
+        ctx.fillText('아이템', p===0?sx:sx+SLOT_W, 167);
+
+        // 새 아이템 획득 플래시
+        if (newItemFlash[p]>0) {
+            newItemFlash[p]--;
+            const a=Math.min(1, newItemFlash[p]/30);
+            ctx.fillStyle=`rgba(255,235,80,${a})`;ctx.font='bold 11px Malgun Gothic';
+            ctx.textAlign=p===0?'left':'right';
+            ctx.fillText('✨ 획득!', p===0?sx:sx+SLOT_W, 155);
+        }
+
+        // 슬롯 없을 때 빈 칸 표시
+        if (items.length===0) {
+            ctx.fillStyle='rgba(255,255,255,0.07)';
+            rrect(sx,slotY(0),SLOT_W,SLOT_H,8); ctx.fill();
+            ctx.fillStyle='rgba(255,255,255,0.18)';ctx.font='9px Malgun Gothic';ctx.textAlign='center';
+            ctx.fillText('없음',sx+SLOT_W/2,slotY(0)+SLOT_H/2+3);
+        }
+
+        items.forEach((type,i) => {
+            const def=ITEM_DEFS[type];
+            const sy=slotY(i);
+            const equipped=canUse&&equippedItem===type&&
+                           playerItems[turn].indexOf(equippedItem)===i;
+            const hovered=mouse.x>sx&&mouse.x<sx+SLOT_W&&mouse.y>sy&&mouse.y<sy+SLOT_H;
+
+            // 배경
+            ctx.fillStyle=equipped?def.color+'cc':hovered&&canUse?def.bg.replace('0.88','0.98'):def.bg;
+            rrect(sx,sy,SLOT_W,SLOT_H,9); ctx.fill();
+
+            // 테두리
+            if (equipped) {
+                ctx.strokeStyle=def.color;ctx.lineWidth=2.5;
+                rrect(sx,sy,SLOT_W,SLOT_H,9);ctx.stroke();
+                ctx.strokeStyle=def.color+'55';ctx.lineWidth=5;
+                rrect(sx-3,sy-3,SLOT_W+6,SLOT_H+6,11);ctx.stroke();
+            } else if (canUse) {
+                ctx.strokeStyle='rgba(255,255,255,0.22)';ctx.lineWidth=1;
+                rrect(sx,sy,SLOT_W,SLOT_H,9);ctx.stroke();
+            }
+
+            // 이모지
+            ctx.font='22px serif';ctx.textAlign='center';
+            ctx.fillText(def.emoji, sx+SLOT_W/2, sy+30);
+
+            // 이름 (아주 작게)
+            ctx.fillStyle='rgba(255,255,255,0.7)';ctx.font='8px Malgun Gothic';
+            ctx.fillText(def.name, sx+SLOT_W/2, sy+SLOT_H-3);
+
+            // 호버 설명 툴팁
+            if (hovered && canUse) {
+                const tw=130, th=38;
+                const tx=p===0?sx+SLOT_W+6:sx-tw-6;
+                ctx.fillStyle='rgba(10,10,20,0.92)';
+                rrect(tx,sy,tw,th,7);ctx.fill();
+                ctx.strokeStyle=def.color+'88';ctx.lineWidth=1;
+                rrect(tx,sy,tw,th,7);ctx.stroke();
+                ctx.fillStyle=def.color;ctx.font='bold 12px Malgun Gothic';ctx.textAlign='left';
+                ctx.fillText(def.emoji+' '+def.name, tx+8, sy+14);
+                ctx.fillStyle='#bbb';ctx.font='10px Malgun Gothic';
+                ctx.fillText(def.desc, tx+8, sy+28);
+            }
+        });
+    });
+}
+
+function drawExplosions() {
+    explosions=explosions.filter(e=>e.alpha>0.02);
+    explosions.forEach(e=>{
+        const grow=(e.max||115)/115;        // 폭발 크기에 비례한 성장 속도
+        e.r+=5.5*grow; e.alpha-=0.042;
+        const g=ctx.createRadialGradient(e.x,e.y,0,e.x,e.y,e.r);
+        g.addColorStop(0,`rgba(255,230,80,${e.alpha})`);
+        g.addColorStop(0.4,`rgba(255,80,10,${e.alpha*0.8})`);
+        g.addColorStop(1,'rgba(0,0,0,0)');
+        ctx.beginPath();ctx.arc(e.x,e.y,e.r,0,Math.PI*2);ctx.fillStyle=g;ctx.fill();
+    });
+}
+
+function drawMines() {
+    const t=Date.now()/250;
+    mines.forEach(mn=>{
+        // 소유자에게만 또렷하게, 상대에겐 거의 안 보이게(로컬 2인플 고려해 옅게)
+        const ownerTurn = (turn===mn.owner);
+        const alpha = ownerTurn ? 0.9 : 0.18;
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();ctx.arc(mn.x,mn.y,9,0,Math.PI*2);
+        ctx.fillStyle='#2d3436';ctx.fill();
+        ctx.strokeStyle=`rgba(255,80,60,${0.6+0.4*Math.sin(t)})`;ctx.lineWidth=2;ctx.stroke();
+        // 스파이크
+        ctx.strokeStyle='#2d3436';ctx.lineWidth=2;
+        for (let i=0;i<6;i++){const a=i*Math.PI/3;ctx.beginPath();ctx.moveTo(mn.x+Math.cos(a)*8,mn.y+Math.sin(a)*8);ctx.lineTo(mn.x+Math.cos(a)*13,mn.y+Math.sin(a)*13);ctx.stroke();}
+        ctx.globalAlpha=1;
+    });
+}
+
+function aimDotColor(i, total) {
+    const a=(1-i/total)*0.9;
+    let [r,g,b]=[255,230,50];
+    if (equippedItem==='FIRE')    [r,g,b]=[255,100,0];
+    if (equippedItem==='ICE')     [r,g,b]=[100,180,255];
+    if (equippedItem==='EXPLODE') [r,g,b]=[255,220,0];
+    if (equippedItem==='BIG')     [r,g,b]=[180,130,255];
+    if (equippedItem==='BOUNCE')  [r,g,b]=[0,200,160];
+    if (equippedItem==='GHOST')   [r,g,b]=[223,230,233];
+    if (equippedItem==='SPIRAL')  [r,g,b]=[180,160,255];
+    return `rgba(${r},${g},${b},${a})`;
+}
+
+function drawAimLine() {
+    if (!selected||!dragAnchor||moving) return;
+    const dx=mouse.x-dragAnchor.x, dy=mouse.y-dragAnchor.y, dist=Math.hypot(dx,dy);
+    if (dist<5) return;
+    const nx=-dx/dist, ny=-dy/dist, power=Math.min(dist/5,MAX_PW);
+
+    if (equippedItem==='SPIRAL') {
+        // 나선 궤적 시뮬레이션 미리보기 (실제 발사 물리 재현)
+        const mult=1.15;
+        let px=selected.x, py=selected.y, vx=nx*power*mult, vy=ny*power*mult;
+        let dotIdx=0;
+        for (let step=0; step<90; step++) {
+            px+=vx; py+=vy; vx*=FRIC; vy*=FRIC;
+            const sp=Math.hypot(vx,vy);
+            if (sp>0.1) { const ang=Math.atan2(vy,vx)+0.055; vx=Math.cos(ang)*sp; vy=Math.sin(ang)*sp; }
+            if (sp<0.5) break;
+            if (px<BOARD.x||px>BOARD.x+BOARD.w||py<BOARD.y||py>BOARD.y+BOARD.h) break;
+            if (step%3===0) {
+                ctx.beginPath(); ctx.arc(px,py,3.2,0,Math.PI*2);
+                ctx.fillStyle=aimDotColor(dotIdx++,30); ctx.fill();
+            }
+        }
+    } else {
+        for (let i=1;i<=14;i++) {
+            ctx.beginPath(); ctx.arc(selected.x+nx*22*i, selected.y+ny*22*i, 3.5, 0, Math.PI*2);
+            ctx.fillStyle=aimDotColor(i,15); ctx.fill();
+        }
+    }
+    ctx.strokeStyle='rgba(255,100,80,0.3)';ctx.lineWidth=1.5;
+    ctx.setLineDash([4,4]);ctx.beginPath();
+    ctx.moveTo(selected.x,selected.y);ctx.lineTo(mouse.x,mouse.y);ctx.stroke();ctx.setLineDash([]);
+
+    const bw=160,bh=14,bx=W/2-bw/2,by=H-54;
+    ctx.fillStyle='rgba(0,0,0,0.58)';rrect(bx-4,by-4,bw+8,bh+8,6);ctx.fill();
+    const ratio=power/MAX_PW;
+    let barCol=ratio<0.5?'#2ecc71':ratio<0.8?'#f39c12':'#e74c3c';
+    if (equippedItem) barCol=ITEM_DEFS[equippedItem].color;
+    ctx.fillStyle=barCol; rrect(bx,by,bw*ratio,bh,4);ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,0.35)';ctx.lineWidth=1;rrect(bx,by,bw,bh,4);ctx.stroke();
+    const label='파워'+(equippedItem?` · ${ITEM_DEFS[equippedItem].emoji}${ITEM_DEFS[equippedItem].name}`:'');
+    ctx.fillStyle='#ccc';ctx.font='12px Malgun Gothic';ctx.textAlign='center';
+    ctx.fillText(label, W/2, H-30);
+}
+
+function drawHint() {
+    if (moving||aiPending||gameState!==STATE.PLAYING) return;
+    const myTurn=!(gameMode===MODE.PVE&&turn===1);
+    let text='';
+    if (myTurn) {
+        if (selected) text='드래그해서 방향·세기 조절 후 놓으세요';
+        else if (equippedItem) text=`[${ITEM_DEFS[equippedItem].emoji} ${ITEM_DEFS[equippedItem].name}] 구슬을 선택하세요`;
+        else text='구슬 클릭 선택 · 왼쪽 아이템 클릭 사용';
+    }
+    if (!text) return;
+    ctx.fillStyle='rgba(255,255,255,0.4)';ctx.font='13px Malgun Gothic';ctx.textAlign='center';
+    ctx.fillText(text,W/2,H-12);
+}
+
+function drawMenu() {
+    const bg=ctx.createLinearGradient(0,0,W,H);
+    bg.addColorStop(0,'#0d1b2a');bg.addColorStop(1,'#17293a');
+    ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+    [[160,195,0],[740,195,1],[160,510,1],[740,510,0]].forEach(([x,y,p])=>{
+        ctx.save();ctx.globalAlpha=0.28;new Marble(x,y,p).draw();ctx.restore();
+    });
+    ctx.fillStyle='#f39c12';ctx.font='bold 82px Malgun Gothic';ctx.textAlign='center';
+    ctx.fillText('알까기',W/2,240);
+    ctx.fillStyle='#9fb3c8';ctx.font='20px Malgun Gothic';
+    ctx.fillText('전통 구슬 튕기기 게임',W/2,290);
+    drawButton(W/2-145,345,290,65,'1인 플레이 (vs AI)','#c0392b','#e74c3c');
+    drawButton(W/2-145,435,290,65,'2인 플레이','#2475b0','#3498db');
+    ctx.fillStyle='rgba(255,255,255,0.28)';ctx.font='14px Malgun Gothic';
+    ctx.fillText('구슬 선택 후 반대 방향으로 당겨 튕기세요!',W/2,560);
+    ctx.fillText('매 턴 아이템을 획득해 전략적으로 활용하세요!',W/2,584);
+}
+
+// 난이도 선택 버튼 레이아웃
+const DIFF_KEYS = ['EASY','NORMAL','HARD'];
+function diffBtnRect(i) { return { x:W/2-180, y:300+i*92, w:360, h:74 }; }
+
+function drawDiffSelect() {
+    const bg=ctx.createLinearGradient(0,0,W,H);
+    bg.addColorStop(0,'#0d1b2a');bg.addColorStop(1,'#17293a');
+    ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+
+    ctx.fillStyle='#f39c12';ctx.font='bold 54px Malgun Gothic';ctx.textAlign='center';
+    ctx.fillText('난이도 선택',W/2,200);
+    ctx.fillStyle='#9fb3c8';ctx.font='18px Malgun Gothic';
+    ctx.fillText('AI 상대의 실력을 고르세요',W/2,240);
+
+    DIFF_KEYS.forEach((k,i)=>{
+        const d=DIFF_DEFS[k], r=diffBtnRect(i);
+        const hov=mouse.x>r.x&&mouse.x<r.x+r.w&&mouse.y>r.y&&mouse.y<r.y+r.h;
+        ctx.fillStyle=hov?d.hcol:d.color; rrect(r.x,r.y,r.w,r.h,14); ctx.fill();
+        ctx.fillStyle='#fff';ctx.font='bold 26px Malgun Gothic';ctx.textAlign='left';
+        ctx.fillText(d.label, r.x+28, r.y+34);
+        ctx.fillStyle='rgba(255,255,255,0.82)';ctx.font='14px Malgun Gothic';
+        ctx.fillText(d.sub, r.x+28, r.y+58);
+        // 난이도 별 표시
+        ctx.font='18px serif';ctx.textAlign='right';
+        ctx.fillText('★'.repeat(i+1)+'☆'.repeat(2-i), r.x+r.w-22, r.y+r.h/2+6);
+    });
+
+    drawButton(W/2-100,580,200,48,'← 뒤로','#555f6e','#7f8c8d');
+}
+
+function drawGameOver() {
+    ctx.fillStyle='rgba(0,0,0,0.75)';ctx.fillRect(0,0,W,H);
+    let msg,col;
+    if (winner===2){msg='무승부!';col='#f39c12';}
+    else if (winner===0){msg=gameMode===MODE.PVE?'승리!':'P1 승리!';col='#e74c3c';}
+    else{msg=gameMode===MODE.PVE?'AI 승리!':'P2 승리!';col='#3498db';}
+    ctx.fillStyle=col;ctx.font='bold 68px Malgun Gothic';ctx.textAlign='center';
+    ctx.fillText(msg,W/2,285);
+    ctx.fillStyle='#ccc';ctx.font='22px Malgun Gothic';
+    ctx.fillText('상대 구슬을 모두 판 밖으로!',W/2,345);
+    drawButton(W/2-145,405,290,62,'다시 하기','#1e8449','#27ae60');
+    drawButton(W/2-145,490,290,62,'메인 메뉴','#555f6e','#7f8c8d');
+}
+
+// ── 게임 루프 ────────────────────────────────────────────────────────────
+function loop() {
+    requestAnimationFrame(loop);
+    ctx.clearRect(0,0,W,H);
+    if (gameState===STATE.MENU) { drawMenu(); return; }
+    if (gameState===STATE.DIFFSELECT) { drawDiffSelect(); return; }
+
+    ctx.fillStyle='#0d1117';ctx.fillRect(0,0,W,H);
+
+    if (gameState===STATE.PLAYING&&moving) {
+        marbles.forEach(m=>m.update());
+        resolveCollisions();
+        checkMines();
+        checkBoundaries();
+        if (!marbles.some(m=>m.alive&&m.speed>0.05)) nextTurn();
+    }
+
+    drawBoard();
+    drawMines();
+    drawHeader();
+    drawExplosions();
+    marbles.forEach(m=>m.draw());
+    drawItems();
+    drawAimLine();
+    drawHint();
+    if (gameState===STATE.GAMEOVER) drawGameOver();
+}
+
+// ── 입력 ─────────────────────────────────────────────────────────────────
+function cpos(e) {
+    const r=canvas.getBoundingClientRect(), s=e.touches?e.touches[0]:e;
+    return {x:(s.clientX-r.left)*(W/r.width), y:(s.clientY-r.top)*(H/r.height)};
+}
+
+function onDown(e) {
+    e.preventDefault();
+    const {x,y}=cpos(e); mouse.x=x;mouse.y=y;
+
+    if (gameState===STATE.MENU) {
+        const cx=W/2;
+        if (x>cx-145&&x<cx+145&&y>345&&y<410){gameMode=MODE.PVE;gameState=STATE.DIFFSELECT;}
+        else if(x>cx-145&&x<cx+145&&y>435&&y<500){gameMode=MODE.PVP;initGame();gameState=STATE.PLAYING;}
+        return;
+    }
+    if (gameState===STATE.DIFFSELECT) {
+        for (let i=0;i<DIFF_KEYS.length;i++) {
+            const r=diffBtnRect(i);
+            if (x>r.x&&x<r.x+r.w&&y>r.y&&y<r.y+r.h) {
+                aiDiff=DIFF_KEYS[i]; gameMode=MODE.PVE; initGame(); gameState=STATE.PLAYING; return;
+            }
+        }
+        if (x>W/2-100&&x<W/2+100&&y>580&&y<628) gameState=STATE.MENU; // 뒤로
+        return;
+    }
+    if (gameState===STATE.GAMEOVER) {
+        const cx=W/2;
+        if (x>cx-145&&x<cx+145&&y>405&&y<467){initGame();gameState=STATE.PLAYING;}
+        else if(x>cx-145&&x<cx+145&&y>490&&y<552){gameState=STATE.MENU;}
+        return;
+    }
+    if (moving||aiPending) return;
+    if (gameMode===MODE.PVE&&turn===1) return;
+
+    // 아이템 슬롯 클릭
+    const items=playerItems[turn];
+    const sx=slotX(turn);
+    for (let i=0;i<items.length;i++) {
+        const sy=slotY(i);
+        if (x>sx&&x<sx+SLOT_W&&y>sy&&y<sy+SLOT_H) {
+            const def=ITEM_DEFS[items[i]];
+            if (def.instant) {
+                const used=items[i];
+                items.splice(i,1);          // 먼저 소모 (강탈 등 슬롯 계산 일관성)
+                equippedItem=null;
+                applyInstantItem(used,turn);
+            } else {
+                // 같은 타입 같은 인덱스 토글
+                const key=items[i]+'_'+i;
+                equippedItem=(equippedItem===items[i]&&playerItems[turn].indexOf(equippedItem)===i)?null:items[i];
+            }
+            return;
+        }
+    }
+
+    // 구슬 선택
+    for (const m of marbles) {
+        if (!m.alive||m.player!==turn) continue;
+        if (Math.hypot(x-m.x,y-m.y) < m.r+20) { selected=m; dragAnchor={x,y}; break; }
+    }
+}
+
+function onMove(e) {
+    e.preventDefault();
+    const {x,y}=cpos(e); mouse.x=x; mouse.y=y;
+}
+
+function onUp(e) {
+    e.preventDefault();
+    const {x,y}=cpos(e);
+    if (gameState!==STATE.PLAYING||moving||aiPending||!selected||!dragAnchor){dragAnchor=null;return;}
+    if (gameMode===MODE.PVE&&turn===1){dragAnchor=null;return;}
+
+    const dx=x-dragAnchor.x, dy=y-dragAnchor.y, dist=Math.hypot(dx,dy);
+    if (dist>14) {
+        let power=Math.min(dist/5,MAX_PW), mult=1.0;
+        if (equippedItem) {
+            const idx=playerItems[turn].indexOf(equippedItem);
+            if (idx!==-1) { mult=applyItemToMarble(selected,equippedItem); playerItems[turn].splice(idx,1); equippedItem=null; }
+        }
+        selected.vx=-(dx/dist)*power*mult;
+        selected.vy=-(dy/dist)*power*mult;
+        moving=true; selected=null; dragAnchor=null;
+    } else { selected=null; dragAnchor=null; }
+}
+
+canvas.addEventListener('mousedown',  onDown);
+canvas.addEventListener('mousemove',  onMove);
+canvas.addEventListener('mouseup',    onUp);
+canvas.addEventListener('touchstart', onDown,{passive:false});
+canvas.addEventListener('touchmove',  onMove,{passive:false});
+canvas.addEventListener('touchend',   onUp,  {passive:false});
+
+loop();
+</script>
+</body>
+</html>
