@@ -44,6 +44,8 @@ const DIFF_DEFS = {
               angleErr:0.12, powMin:0.70, powMax:1.00, useItem:0.80, smartTarget:true,  knockout:false, smartItem:false, color:'#e67e22', hcol:'#f39c12' },
     HARD:   { label:'어려움', sub:'거리에 맞춰 파워를 조절하는 정밀형',
               angleErr:0.025,powMin:0.92, powMax:1.00, useItem:1.00, smartTarget:true,  knockout:true,  smartItem:true,  adaptivePower:true, color:'#c0392b', hcol:'#e74c3c' },
+    VERYHARD:{ label:'매우 어려움', sub:'아이템을 이해하고 수백 개의 샷을 계산하는 끝판왕',
+              simulate:true, thinkMs:2200, pairs:24, angleErr:0.004, color:'#6c3483', hcol:'#8e44ad' },
 };
 // AI가 선호하는 아이템 우선순위(클수록 우선)
 const AI_ITEM_PRIORITY = { FIRE:9, LIGHTNING:8, MERGE:7, AGAIN:7, GHOST:6, CHAIN:6, MAGNET:6, WIND:6, SWAP:6, STEAL:6, EXPLODE:5, ICE:5, MINE:5, REVIVE:5, ROULETTE:4, MIRROR:4, BIG:4, SHIELD:4, SPIRAL:3, BOUNCE:2, SPLIT:2 };
@@ -292,7 +294,7 @@ class Marble {
 // ── 초기화 ───────────────────────────────────────────────────────────────
 function initGame() {
     marbles=[]; turn=0; selected=null; dragAnchor=null;
-    moving=false; aiPending=false; winner=-1;
+    moving=false; aiPending=false; winner=-1; aiGameId++;
     playerItems=[[], []]; equippedItem=null; explosions=[]; newItemFlash=[0,0];
     mines=[]; extraTurn=false; mirror=[false,false];
 
@@ -567,7 +569,7 @@ function nextTurn() {
         extraTurn=false;
         if (gameMode===MODE.PVE && turn===1) {
             aiPending=true;
-            setTimeout(()=>{ doAI(); aiPending=false; moving=true; }, AI_MS);
+            setTimeout(()=>runAI(()=>{ aiPending=false; moving=true; }), AI_MS);
         }
         return;
     }
@@ -590,7 +592,7 @@ function nextTurn() {
 
     if (gameMode===MODE.PVE && turn===1) {
         aiPending=true;
-        setTimeout(()=>{ doAI(); aiPending=false; moving=true; }, AI_MS);
+        setTimeout(()=>runAI(()=>{ aiPending=false; moving=true; }), AI_MS);
     }
 }
 
@@ -605,8 +607,253 @@ function edgeDistAlong(x, y, dx, dy) {
     return t === Infinity ? 9999 : t;
 }
 
+// ── 매우 어려움 AI ────────────────────────────────────────────────────────
+// 실제 게임 물리 엔진으로 후보 샷을 미리 끝까지 돌려보고(시뮬레이션),
+// "상대를 가장 많이 떨어뜨리고 아군 피해는 가장 적은" 샷과 아이템 조합을 고른다.
+let aiGameId = 0;   // 새 게임이 시작되면 증가 → 계산 중이던 이전 게임의 AI는 중단
+
+function cloneMarble(m) { return Object.assign(Object.create(Marble.prototype), m); }
+
+// 현재(또는 주어진) 상태의 깊은 복사본
+function snapState(src) {
+    src = src || { marbles, mines, mirror, items: playerItems, extraTurn };
+    return { marbles: src.marbles.map(cloneMarble), mines: src.mines.map(mn => ({ ...mn })),
+             mirror: [...src.mirror], items: src.items.map(a => [...a]), extraTurn: src.extraTurn };
+}
+
+// 전역 게임 상태를 잠시 st로 바꿔 fn 실행 → 끝나면 원래대로 복구 (실제 게임은 건드리지 않음)
+function withState(st, fn) {
+    const sv = { marbles, mines, explosions, mirror, playerItems, extraTurn };
+    marbles = st.marbles; mines = st.mines; explosions = []; mirror = st.mirror;
+    playerItems = st.items; extraTurn = st.extraTurn;
+    try { return fn(); }
+    finally {
+        st.marbles = marbles; st.mines = mines; st.extraTurn = extraTurn;
+        marbles = sv.marbles; mines = sv.mines; explosions = sv.explosions; mirror = sv.mirror;
+        playerItems = sv.playerItems; extraTurn = sv.extraTurn;
+    }
+}
+
+function runPhysicsToRest() {
+    for (let f = 0; f < 900; f++) {
+        marbles.forEach(m => m.update());
+        resolveCollisions();
+        checkMines();
+        checkBoundaries();
+        if (!marbles.some(m => m.alive && m.speed > 0.05)) break;
+    }
+}
+
+// 시뮬레이션 대상 상태 base에서 한 샷을 끝까지 돌려본 뒤의 상태를 돌려줌
+function simulateShot(base, shot) {
+    const st = snapState(base);
+    withState(st, () => {
+        const sh = marbles[shot.idx];
+        if (shot.shield) sh.shielded = true;
+        const mult = shot.item ? applyItemToMarble(sh, shot.item) : 1.0;
+        sh.vx = Math.cos(shot.angle) * shot.power * mult;
+        sh.vy = Math.sin(shot.angle) * shot.power * mult;
+        runPhysicsToRest();
+    });
+    return st;
+}
+
+// AI(플레이어 1) 입장의 보드 점수
+//  · 상대 구슬 1개 = +100, 아군 구슬 1개 = 150 (아군 피해를 더 무겁게 봄)
+//  · 판 가장자리 근처에 남은 아군 구슬은 다음 턴에 잡히기 쉬우므로 감점, 상대는 가점
+function evaluateBoard(list) {
+    let mineN = 0, theirN = 0, risk = 0;
+    for (const m of list) {
+        if (!m.alive || m.isClone) continue;
+        const w = m.isMerged ? m.mergedCount : 1;
+        const edge = Math.min(m.x-BOARD.x, BOARD.x+BOARD.w-m.x, m.y-BOARD.y, BOARD.y+BOARD.h-m.y) - m.r;
+        const near = Math.max(0, 45 - edge) / 45;           // 0(안전) ~ 1(가장자리에 붙음)
+        if (m.player === 1) { mineN += w;  if (!m.shielded) risk -= near * 35 * w; }
+        else                { theirN += w; if (!m.shielded) risk += near * 20 * w; }
+    }
+    if (theirN === 0 && mineN > 0) return 1e6;
+    if (mineN === 0) return -1e6;
+    return mineN * 150 - theirN * 100 + risk;
+}
+
+// 보드에서 위치를 움직이지 않는 '공짜 가치' 즉시형 아이템: 계산 전에 바로 사용
+function aiUseFreeItems() {
+    const items = playerItems[1];
+    const take = t => { const i = items.indexOf(t); if (i === -1) return false; items.splice(i, 1); applyInstantItem(t, 1); return true; };
+    take('ROULETTE');                                       // 무작위라 먼저 돌려서 결과를 보고 계획
+    while (take('REVIVE')) {}                               // 구슬 추가는 언제나 이득
+    while (take('MINE')) {}                                 // 내 진영 앞 방어선
+    if (playerItems[0].length) take('STEAL');               // 훔칠 게 있을 때만
+    take('MIRROR');                                         // 상대의 다음 공격 반사 (내 턴엔 손해 없음)
+    if (!extraTurn) take('AGAIN');                          // 한 번 더 쏘기는 순이득 (한 턴에 하나만 의미 있음)
+    // ICE(냉동)는 상대가 덜 밀려나 내 공격에 불리하므로 쓰지 않음
+}
+
+// 후보 조준각: 정면 + 타겟을 가까운 가장자리 쪽으로 밀어내는 '고스트볼' 조준
+function aimAngles(am, tm) {
+    const res = [Math.atan2(tm.y-am.y, tm.x-am.x)];
+    const dists = [
+        [tm.x-BOARD.x, -1, 0], [BOARD.x+BOARD.w-tm.x, 1, 0],
+        [tm.y-BOARD.y, 0, -1], [BOARD.y+BOARD.h-tm.y, 0, 1],
+    ].sort((a, b) => a[0] - b[0]);
+    for (const [, ux, uy] of dists.slice(0, 2)) {
+        const gx = tm.x - ux*(am.r+tm.r), gy = tm.y - uy*(am.r+tm.r);
+        const dx = gx-am.x, dy = gy-am.y, dl = Math.hypot(dx, dy);
+        // 밀어낼 방향과 반대쪽에서 오는 각도는 물리적으로 불가능
+        if (dl > 1 && (dx*ux + dy*uy)/dl > 0.2) res.push(Math.atan2(dy, dx));
+    }
+    return res;
+}
+
+// 유망한 (내 구슬, 상대 구슬) 조합을 휴리스틱으로 추림
+function rankPairs(st, k) {
+    const mine = [], theirs = [];
+    st.marbles.forEach((m, i) => {
+        if (!m.alive || m.isClone) return;
+        if (m.player === 1) mine.push(i); else theirs.push(m);
+    });
+    const pairs = [];
+    for (const idx of mine) {
+        const am = st.marbles[idx];
+        for (const tm of theirs) {
+            const d = Math.hypot(tm.x-am.x, tm.y-am.y);
+            if (d < 0.01) continue;
+            const edge = Math.min(tm.x-BOARD.x, BOARD.x+BOARD.w-tm.x, tm.y-BOARD.y, BOARD.y+BOARD.h-tm.y);
+            const exit = edgeDistAlong(tm.x, tm.y, (tm.x-am.x)/d, (tm.y-am.y)/d);
+            pairs.push({ idx, am, tm, h: 250/(d+10) + 250/(edge+10) + 500/(exit+30) });
+        }
+    }
+    pairs.sort((a, b) => b.h - a.h);
+    return pairs.slice(0, k);
+}
+
+// 탐색 본체 (generator: 시뮬레이션 1회마다 yield → 화면이 멈추지 않게 나눠서 실행)
+function* aiSearch(diff) {
+    const deadline = performance.now() + diff.thinkMs;
+    aiUseFreeItems();
+
+    const held = playerItems[1];
+    const itemCost = held.length >= MAX_ITEMS ? 8 : 22;     // 슬롯이 꽉 찼으면 아끼지 않음
+    const shotItems = [...new Set(held.filter(t => ITEM_DEFS[t] && !ITEM_DEFS[t].instant))];
+    const hasShield = held.includes('SHIELD');
+
+    // 보드를 바꾸는 즉시형(자석·돌풍·위치교환·합체)은 '쓴 경우/안 쓴 경우'를 모두 시뮬레이션해 비교
+    const boardItems = ['MAGNET', 'WIND', 'SWAP', 'MERGE'].filter(t => held.includes(t));
+    const preOptions = [[]];
+    boardItems.forEach(t => preOptions.push([t]));
+    const combo = boardItems.filter(t => t !== 'MERGE');
+    if (combo.length >= 2) preOptions.push(combo);
+
+    const pres = preOptions.map(pre => {
+        const st = snapState();
+        withState(st, () => pre.forEach(t => {
+            const i = playerItems[1].indexOf(t); if (i !== -1) playerItems[1].splice(i, 1);
+            applyInstantItem(t, 1);
+        }));
+        return { pre, st, pairs: rankPairs(st, diff.pairs) };
+    });
+
+    let best = null;
+    const results = [];
+    const tryShot = (p, shot) => {
+        const end = simulateShot(p.st, shot);
+        let s = evaluateBoard(end.marbles);
+        s -= (p.pre.length + (shot.item ? 1 : 0) + (shot.shield ? 1 : 0)) * itemCost;
+        const r = { s, p, shot };
+        results.push(r);
+        if (!best || s > best.s) best = r;
+    };
+    const timeUp = () => performance.now() > deadline;
+
+    // 1단계: 넓게 훑기 (중요한 후보부터, 시간 예산 안에서)
+    const stages = [
+        { offs:[0],              pows:[1.0],        items:[null],     pre:'base' },
+        { offs:[0],              pows:[1.0],        items:[null],     pre:'other' },
+        { offs:[0],              pows:[1.0],        items:shotItems,  pre:'all', limit:10 },
+        { offs:[0],              pows:[0.7, 0.45],  items:[null],     pre:'base' },
+        { offs:[0],              pows:[1.0],        items:[null],     pre:'all', shield:true, limit:6 },
+        { offs:[-0.03, 0.03],    pows:[1.0, 0.7],   items:[null],     pre:'base' },
+        { offs:[0],              pows:[0.7],        items:shotItems,  pre:'all', limit:10 },
+        { offs:[0],              pows:[0.7, 0.45],  items:[null],     pre:'other' },
+    ];
+    search:
+    for (const sg of stages) {
+        if (sg.shield && !hasShield) continue;
+        const ps = sg.pre === 'base' ? pres.slice(0, 1) : sg.pre === 'other' ? pres.slice(1) : pres;
+        for (const p of ps) {
+            for (const pr of p.pairs.slice(0, sg.limit || p.pairs.length))
+                for (const base of aimAngles(pr.am, pr.tm))
+                    for (const o of sg.offs) for (const pw of sg.pows) for (const it of sg.items) {
+                        if (timeUp()) break search;
+                        tryShot(p, { idx: pr.idx, angle: base+o, power: MAX_PW*pw, item: it, shield: !!sg.shield });
+                        yield;
+                    }
+        }
+    }
+
+    // 2단계: 상위 후보 주변을 미세 조정 (각도·세기 언덕 오르기)
+    results.sort((a, b) => b.s - a.s);
+    const seeds = results.slice(0, 6);
+    for (const seed of seeds) {
+        let cur = seed, step = 0.016, pstep = 0.12;
+        for (let it = 0; it < 6 && !timeUp(); it++) {
+            let improved = false;
+            const tweaks = [[step,0],[-step,0],[0,pstep],[0,-pstep]];
+            for (const [da, dp] of tweaks) {
+                if (timeUp()) break;
+                const pw = Math.min(MAX_PW, Math.max(MAX_PW*0.3, cur.shot.power + MAX_PW*dp));
+                tryShot(cur.p, { ...cur.shot, angle: cur.shot.angle+da, power: pw });
+                yield;
+                const r = results[results.length-1];
+                if (r.s > cur.s) { cur = r; improved = true; }
+            }
+            if (!improved) { step /= 2; pstep /= 2; }
+        }
+    }
+    if (!best) return;
+
+    // 3단계: 실제로 실행 — 선택된 보드 아이템 사용 → 샷 아이템 장착 → 발사
+    const take = t => { const i = playerItems[1].indexOf(t); if (i !== -1) { playerItems[1].splice(i, 1); return true; } return false; };
+    best.p.pre.forEach(t => { if (take(t)) applyInstantItem(t, 1); });
+    const sh = marbles[best.shot.idx];
+    if (!sh || !sh.alive) return;
+    if (best.shot.shield && take('SHIELD')) sh.shielded = true;
+    // 방패를 쏘는 구슬에 쓰지 않았다면, 샷 이후 가장 위험해질 아군 구슬을 보호
+    if (!best.shot.shield && playerItems[1].includes('SHIELD')) {
+        const end = simulateShot(snapState(), best.shot);
+        let worst = -1, wEdge = Infinity;
+        end.marbles.forEach((m, i) => {
+            if (i >= marbles.length || !m.alive || m.player !== 1 || m.isClone) return;
+            const e = Math.min(m.x-BOARD.x, BOARD.x+BOARD.w-m.x, m.y-BOARD.y, BOARD.y+BOARD.h-m.y);
+            if (e < wEdge) { wEdge = e; worst = i; }
+        });
+        if (worst !== -1 && wEdge < 45 && take('SHIELD')) marbles[worst].shielded = true;
+    }
+    let mult = 1.0;
+    if (best.shot.item && take(best.shot.item)) mult = applyItemToMarble(sh, best.shot.item);
+    const angle = best.shot.angle + (Math.random()-0.5)*diff.angleErr;
+    sh.vx = Math.cos(angle) * best.shot.power * mult;
+    sh.vy = Math.sin(angle) * best.shot.power * mult;
+}
+
+// AI 턴 실행: 시뮬레이션형은 조금씩 나눠 계산해 화면이 멈추지 않게 함
+function runAI(done) {
+    const diff = DIFF_DEFS[aiDiff];
+    if (!diff.simulate) { doAI(); done(); return; }
+    const gid = aiGameId, gen = aiSearch(diff);
+    const step = () => {
+        if (gid !== aiGameId || gameState !== STATE.PLAYING) return;   // 게임이 바뀌었으면 중단
+        const t = performance.now();
+        let r;
+        do { r = gen.next(); } while (!r.done && performance.now() - t < 12);
+        if (r.done) done(); else setTimeout(step, 0);
+    };
+    step();
+}
+
 function doAI() {
     const diff = DIFF_DEFS[aiDiff];
+    if (diff.simulate) { const g = aiSearch(diff); while (!g.next().done) {} return; }  // 동기 실행(테스트용)
 
     // 1) 아이템 사용 결정 (있고 확률 통과 시)
     let heldItem = null;
@@ -956,8 +1203,8 @@ function drawMenu() {
 }
 
 // 난이도 선택 버튼 레이아웃
-const DIFF_KEYS = ['EASY','NORMAL','HARD'];
-function diffBtnRect(i) { return { x:W/2-180, y:300+i*92, w:360, h:74 }; }
+const DIFF_KEYS = ['EASY','NORMAL','HARD','VERYHARD'];
+function diffBtnRect(i) { return { x:W/2-210, y:262+i*80, w:420, h:70 }; }
 
 function drawDiffSelect() {
     const bg=ctx.createLinearGradient(0,0,W,H);
@@ -979,7 +1226,7 @@ function drawDiffSelect() {
         ctx.fillText(d.sub, r.x+28, r.y+58);
         // 난이도 별 표시
         ctx.font='18px serif';ctx.textAlign='right';
-        ctx.fillText('★'.repeat(i+1)+'☆'.repeat(2-i), r.x+r.w-22, r.y+r.h/2+6);
+        ctx.fillText('★'.repeat(i+1)+'☆'.repeat(3-i), r.x+r.w-22, r.y+28);
     });
 
     drawButton(W/2-100,580,200,48,'← 뒤로','#555f6e','#7f8c8d');
@@ -1029,7 +1276,9 @@ function loop() {
 
 // ── 입력 ─────────────────────────────────────────────────────────────────
 function cpos(e) {
-    const r=canvas.getBoundingClientRect(), s=e.touches?e.touches[0]:e;
+    const r=canvas.getBoundingClientRect();
+    // touchend 시엔 e.touches가 비므로 changedTouches에서 좌표를 가져온다
+    const s=(e.touches&&e.touches[0]) || (e.changedTouches&&e.changedTouches[0]) || e;
     return {x:(s.clientX-r.left)*(W/r.width), y:(s.clientY-r.top)*(H/r.height)};
 }
 
